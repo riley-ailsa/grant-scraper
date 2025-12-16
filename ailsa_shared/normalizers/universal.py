@@ -17,6 +17,7 @@ from ..models import (
     DatesSection, FundingSection, HowToApplySection,
     AssessmentSection, SupportingInfoSection, ContactsSection,
     SupportingDocument, Contact, ProgrammeInfo, ProcessingInfo, CompetitionType,
+    ApplicationQuestion,
 )
 from ..mongodb_client import clean_html, parse_date, infer_status_from_dates
 
@@ -221,6 +222,7 @@ def normalize_universal_grant(raw: Dict[str, Any]) -> Grant:
             registration_required=None,
             steps=[],
             documents_required=[],
+            application_questions=_parse_application_questions(raw.get('application_questions', [])),
             word_limits=None,
             page_limits=None,
             submission_format=None,
@@ -277,7 +279,7 @@ def normalize_universal_grant(raw: Dict[str, Any]) -> Grant:
     # Build grant object
     return Grant(
         grant_id=grant_id,
-        source=GrantSource.INNOVATE_UK,  # Use as generic UK source, or could add UNIVERSAL
+        source=GrantSource.UNIVERSAL,
         external_id=_extract_external_id(url),
         title=raw.get('title', '')[:500],
         url=url,
@@ -488,3 +490,19 @@ def _parse_datetime(value) -> Optional[datetime]:
         except:
             return None
     return None
+
+
+def _parse_application_questions(raw_questions: List[Dict]) -> List[ApplicationQuestion]:
+    """Convert raw question dicts to ApplicationQuestion objects."""
+    questions = []
+    for q in raw_questions[:30]:  # Limit to 30 questions
+        questions.append(ApplicationQuestion(
+            question=q.get('question', ''),
+            field_type=q.get('field_type'),
+            required=q.get('required', False),
+            max_chars=q.get('max_chars'),
+            max_words=q.get('max_words'),
+            hint=q.get('hint'),
+            order=q.get('order'),
+        ))
+    return questions

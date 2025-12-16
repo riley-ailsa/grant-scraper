@@ -183,7 +183,8 @@ def infer_status_from_dates(
         elif closes_at is None or closes_at >= now:
             return GrantStatus.OPEN
 
-    return GrantStatus.UNKNOWN
+    # Default to OPEN when no dates are specified (most grants without dates are open)
+    return GrantStatus.OPEN
 
 
 def convert_eur_to_gbp(eur_amount: int, rate: float = None) -> int:

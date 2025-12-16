@@ -18,6 +18,8 @@ class GrantSource(str, Enum):
     HORIZON_EUROPE = "horizon_europe"
     DIGITAL_EUROPE = "digital_europe"
     EUREKA = "eureka"
+    ROYCE = "royce"
+    UNIVERSAL = "universal"
 
 
 class GrantStatus(str, Enum):
@@ -134,6 +136,18 @@ class FundingSection:
 
 
 @dataclass
+class ApplicationQuestion:
+    """A single application form question/field."""
+    question: str
+    field_type: Optional[str] = None  # text, textarea, select, file, etc.
+    required: bool = False
+    max_chars: Optional[int] = None
+    max_words: Optional[int] = None
+    hint: Optional[str] = None  # helper text/description
+    order: Optional[int] = None
+
+
+@dataclass
 class HowToApplySection:
     """Application process information."""
     text: Optional[str] = None
@@ -143,6 +157,7 @@ class HowToApplySection:
     registration_required: Optional[bool] = None
     steps: List[str] = field(default_factory=list)
     documents_required: List[str] = field(default_factory=list)
+    application_questions: List[ApplicationQuestion] = field(default_factory=list)
     word_limits: Optional[Dict[str, int]] = None
     page_limits: Optional[Dict[str, int]] = None
     submission_format: Optional[str] = None

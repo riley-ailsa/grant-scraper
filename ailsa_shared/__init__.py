@@ -28,6 +28,7 @@ from .models import (
     FAQ,
     RelatedLink,
     Contact,
+    ApplicationQuestion,
     
     # Metadata
     ProgrammeInfo,
@@ -87,6 +88,7 @@ __all__ = [
     'FAQ',
     'RelatedLink',
     'Contact',
+    'ApplicationQuestion',
     
     # Metadata
     'ProgrammeInfo',

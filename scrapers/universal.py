@@ -24,6 +24,7 @@ import argparse
 import logging
 import json
 import os
+import io
 from datetime import datetime, timezone
 from typing import List, Dict, Any, Optional, Tuple
 from urllib.parse import urljoin, urlparse
@@ -32,6 +33,13 @@ from pathlib import Path
 import requests
 from bs4 import BeautifulSoup, Comment
 from tqdm import tqdm
+
+# PDF extraction (optional)
+try:
+    import pdfplumber
+    PDF_AVAILABLE = True
+except ImportError:
+    PDF_AVAILABLE = False
 
 import sys
 sys.path.insert(0, str(Path(__file__).parent.parent))
@@ -117,19 +125,78 @@ SECTION_KEYWORDS = {
 class UniversalScraper(BaseScraper):
     """
     Universal scraper for any funding opportunity page.
-    
+
     Uses intelligent content extraction to parse grant information
-    from any website structure.
+    from any website structure. Supports both HTML pages and PDF documents.
     """
-    
+
     SOURCE_NAME = "universal"
     REQUEST_DELAY = 1.0
-    
+
     def __init__(self, use_llm: bool = False, llm_model: str = "gpt-4o-mini", **kwargs):
         super().__init__(**kwargs)
         self.use_llm = use_llm
         self.llm_model = llm_model
         self._openai = None
+
+    def _is_pdf_url(self, url: str) -> bool:
+        """Check if URL points to a PDF file."""
+        parsed = urlparse(url.lower())
+        return parsed.path.endswith('.pdf')
+
+    def _is_pdf_response(self, response) -> bool:
+        """Check if response content is a PDF."""
+        content_type = response.headers.get('Content-Type', '').lower()
+        if 'application/pdf' in content_type:
+            return True
+        # Check magic bytes for PDF
+        if hasattr(response, 'content') and response.content[:4] == b'%PDF':
+            return True
+        return False
+
+    def _extract_pdf_text(self, content: bytes) -> str:
+        """Extract text content from PDF bytes."""
+        if not PDF_AVAILABLE:
+            logger.warning("pdfplumber not installed. Run: pip install pdfplumber")
+            return ""
+
+        try:
+            with pdfplumber.open(io.BytesIO(content)) as pdf:
+                text_parts = []
+                for page in pdf.pages:
+                    page_text = page.extract_text()
+                    if page_text:
+                        text_parts.append(page_text)
+                return '\n\n'.join(text_parts)
+        except Exception as e:
+            logger.error(f"Failed to extract PDF text: {e}")
+            return ""
+
+    def _extract_pdf_title(self, content: bytes, full_text: str) -> str:
+        """Extract title from PDF metadata or first lines."""
+        if not PDF_AVAILABLE:
+            return ""
+
+        try:
+            with pdfplumber.open(io.BytesIO(content)) as pdf:
+                # Try PDF metadata first
+                if pdf.metadata:
+                    title = pdf.metadata.get('Title') or pdf.metadata.get('title')
+                    if title and len(title.strip()) > 5:
+                        return title.strip()
+        except Exception:
+            pass
+
+        # Fall back to first significant line from text
+        if full_text:
+            lines = [l.strip() for l in full_text.split('\n') if l.strip()]
+            for line in lines[:10]:
+                # Skip short lines or lines that look like headers/footers
+                if len(line) > 15 and len(line) < 200:
+                    if not re.match(r'^(page\s*\d+|www\.|http|©|\d{1,2}[/\-]\d{1,2}[/\-]\d{2,4})', line.lower()):
+                        return line
+
+        return ""
     
     @property
     def openai(self):
@@ -150,19 +217,25 @@ class UniversalScraper(BaseScraper):
     def scrape_page(self, url: str) -> Optional[Dict[str, Any]]:
         """
         Scrape a single funding opportunity page.
-        
+
         Uses multiple extraction strategies:
         1. Structured data (JSON-LD, meta tags)
         2. Keyword-based section detection
         3. Pattern matching for dates, money, contacts
         4. Optional LLM extraction for complex pages
+
+        Supports both HTML pages and PDF documents.
         """
         logger.info(f"Scraping: {url}")
-        
+
         response = self.get(url)
         if not response:
             return None
-        
+
+        # Check if response is a PDF
+        if self._is_pdf_url(url) or self._is_pdf_response(response):
+            return self._scrape_pdf(url, response)
+
         soup = BeautifulSoup(response.text, 'lxml')
         
         # Remove script, style, and comment elements
@@ -216,15 +289,128 @@ class UniversalScraper(BaseScraper):
         
         # Extract application URL
         raw['apply_url'] = self._extract_apply_url(soup, url)
-        
+
+        # Extract application form questions
+        raw['application_questions'] = self._extract_application_questions(soup, raw['full_text'])
+
         # Optional: LLM extraction for complex pages
         if self.use_llm and self.openai:
             llm_extracted = self._llm_extract(raw['full_text'][:8000], raw['title'])
             raw['llm_extracted'] = llm_extracted
             # Merge LLM results with pattern-matched results
             raw = self._merge_llm_results(raw, llm_extracted)
-        
+
         return raw
+
+    def _scrape_pdf(self, url: str, response) -> Optional[Dict[str, Any]]:
+        """
+        Scrape a PDF document for grant information.
+
+        Extracts text from the PDF and applies the same pattern matching
+        used for HTML pages.
+        """
+        logger.info(f"Processing PDF: {url}")
+
+        if not PDF_AVAILABLE:
+            logger.error("Cannot process PDF - pdfplumber not installed. Run: pip install pdfplumber")
+            return None
+
+        # Extract text from PDF
+        full_text = self._extract_pdf_text(response.content)
+        if not full_text or len(full_text.strip()) < 50:
+            logger.warning(f"Could not extract text from PDF: {url}")
+            return None
+
+        parsed_url = urlparse(url)
+
+        raw = {
+            'url': url,
+            'scraped_at': datetime.now(timezone.utc),
+            'source': 'universal',
+            'is_pdf': True,
+            'domain': parsed_url.netloc,
+        }
+
+        # Extract title from PDF metadata or content
+        raw['title'] = self._extract_pdf_title(response.content, full_text)
+
+        if not raw['title']:
+            # Fall back to filename from URL
+            filename = parsed_url.path.split('/')[-1]
+            if filename.endswith('.pdf'):
+                filename = filename[:-4]
+            raw['title'] = filename.replace('-', ' ').replace('_', ' ').title()
+
+        if not raw['title'] or len(raw['title']) < 5:
+            logger.warning(f"Could not extract title from PDF: {url}")
+            return None
+
+        # Extract funder from domain
+        raw['funder_name'] = self._extract_funder_name_from_domain(parsed_url.netloc)
+
+        raw['full_text'] = full_text
+
+        # Extract dates from PDF text
+        raw['dates'] = self._extract_all_dates(None, full_text)
+        raw['opening_date'] = raw['dates'].get('opens')
+        raw['closing_date'] = raw['dates'].get('closes')
+
+        # Extract funding amounts
+        raw['funding'] = self._extract_funding_amounts(full_text)
+
+        # Extract contact information from text
+        raw['contacts'] = self._extract_contacts_from_text(full_text)
+
+        # No HTML-specific extractions for PDF
+        raw['documents'] = [{'title': raw['title'], 'url': url, 'type': 'PDF'}]
+        raw['apply_url'] = None
+        raw['sections'] = {}
+        raw['application_questions'] = []
+
+        # Optional: LLM extraction for PDFs (often very useful)
+        if self.use_llm and self.openai:
+            llm_extracted = self._llm_extract(full_text[:8000], raw['title'])
+            raw['llm_extracted'] = llm_extracted
+            raw = self._merge_llm_results(raw, llm_extracted)
+
+        return raw
+
+    def _extract_funder_name_from_domain(self, domain: str) -> str:
+        """Extract funder name from domain."""
+        domain_clean = domain.replace('www.', '').lower()
+        if domain_clean in self.KNOWN_FUNDERS:
+            return self.KNOWN_FUNDERS[domain_clean]
+        name = domain.replace('www.', '').split('.')[0]
+        return name.replace('-', ' ').replace('_', ' ').title()
+
+    def _extract_contacts_from_text(self, text: str) -> Dict[str, Any]:
+        """Extract contact information from plain text."""
+        contacts = {
+            'emails': [],
+            'phones': [],
+            'names': [],
+        }
+
+        # Find emails
+        email_pattern = r'[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}'
+        for match in re.finditer(email_pattern, text):
+            email = match.group(0)
+            if email not in contacts['emails']:
+                contacts['emails'].append(email)
+
+        # Find phone numbers
+        phone_patterns = [
+            r'(?:\+44|0)\s*\d{3,4}\s*\d{3}\s*\d{3,4}',
+            r'(?:\+44|0)\d{10,11}',
+            r'\d{5}\s*\d{6}',
+        ]
+        for pattern in phone_patterns:
+            for match in re.finditer(pattern, text):
+                phone = match.group(0)
+                if phone not in contacts['phones']:
+                    contacts['phones'].append(phone)
+
+        return contacts
 
     def _extract_title(self, soup: BeautifulSoup) -> str:
         """Extract page title using multiple strategies."""
@@ -259,13 +445,34 @@ class UniversalScraper(BaseScraper):
         
         return ''
 
+    # Known funder name mappings (domain -> proper name)
+    KNOWN_FUNDERS = {
+        'openai.com': 'OpenAI',
+        'google.com': 'Google',
+        'microsoft.com': 'Microsoft',
+        'meta.com': 'Meta',
+        'anthropic.com': 'Anthropic',
+        'amazon.com': 'Amazon',
+        'aws.amazon.com': 'Amazon Web Services',
+        'wellcome.org': 'Wellcome Trust',
+        'gatesfoundation.org': 'Bill & Melinda Gates Foundation',
+        'nihr.ac.uk': 'NIHR',
+        'ukri.org': 'UKRI',
+        'innovateuk.ukri.org': 'Innovate UK',
+    }
+
     def _extract_funder_name(self, soup: BeautifulSoup, domain: str) -> str:
         """Extract funder/organisation name."""
+        # Check known funders first
+        domain_clean = domain.replace('www.', '').lower()
+        if domain_clean in self.KNOWN_FUNDERS:
+            return self.KNOWN_FUNDERS[domain_clean]
+
         # Try og:site_name
         site_name = soup.find('meta', property='og:site_name')
         if site_name and site_name.get('content'):
             return site_name['content']
-        
+
         # Try organisation schema
         for script in soup.find_all('script', type='application/ld+json'):
             try:
@@ -277,7 +484,19 @@ class UniversalScraper(BaseScraper):
                         return data['publisher']['name']
             except:
                 continue
-        
+
+        # Try to extract from title tag (often has proper casing)
+        title_tag = soup.find('title')
+        if title_tag:
+            title = title_tag.get_text(strip=True)
+            # Look for " | Funder Name" or " - Funder Name" pattern
+            parts = re.split(r'\s*[\|–—-]\s*', title)
+            if len(parts) > 1:
+                # Last part is often the site/funder name
+                potential_name = parts[-1].strip()
+                if len(potential_name) > 2 and len(potential_name) < 50:
+                    return potential_name
+
         # Fall back to domain name (clean up)
         name = domain.replace('www.', '').split('.')[0]
         return name.replace('-', ' ').replace('_', ' ').title()
@@ -583,6 +802,271 @@ class UniversalScraper(BaseScraper):
                 return urljoin(base_url, link['href'])
         
         return None
+
+    def _extract_application_questions(
+        self,
+        soup: BeautifulSoup,
+        full_text: str
+    ) -> List[Dict[str, Any]]:
+        """
+        Extract application form questions from HTML or text.
+
+        Looks for:
+        1. HTML form fields (input, textarea, select)
+        2. Text patterns like "Question *" or "Field name (500 words max)"
+        """
+        questions = []
+        seen_questions = set()  # normalized lowercase versions for dedup
+        order = 0
+
+        def normalize_for_dedup(text: str) -> str:
+            """Normalize question text for deduplication."""
+            # Remove asterisks, colons, extra whitespace, lowercase
+            normalized = re.sub(r'[\*:\(\)]', '', text.lower())
+            normalized = re.sub(r'\s+', ' ', normalized).strip()
+            # Remove common prefixes like "cybersecurity grant "
+            normalized = re.sub(r'^(cybersecurity grant|application|form)\s+', '', normalized)
+            return normalized
+
+        # Strategy 1: Extract from HTML form elements
+        for form in soup.find_all('form'):
+            for field in form.find_all(['input', 'textarea', 'select']):
+                field_type = field.get('type', 'text')
+                # Skip hidden, submit, and other non-input types
+                if field_type in ['hidden', 'submit', 'button', 'reset', 'checkbox', 'radio']:
+                    continue
+
+                # Skip fields that look like internal CRM/tracking fields
+                field_name = (field.get('name') or '').lower()
+                field_id = (field.get('id') or '').lower()
+                crm_patterns = ['utm_', 'ga_', 'hubspot', 'salesforce', 'marketo', 'pardot', 'form_fill', 'formfill',
+                               'cybersecurity_grant', 'cybersecurity grant', 'operational_opt', 'ip_country']
+                if any(x in field_name or x in field_id for x in crm_patterns):
+                    continue
+
+                # Find label
+                field_id = field.get('id') or field.get('name', '')
+                label = None
+
+                # Try to find associated label
+                if field_id:
+                    label_elem = soup.find('label', {'for': field_id})
+                    if label_elem:
+                        label = label_elem.get_text(strip=True)
+
+                # Try aria-label or placeholder
+                if not label:
+                    label = field.get('aria-label') or field.get('placeholder')
+
+                # Try preceding sibling text
+                if not label and field.parent:
+                    prev = field.find_previous_sibling(['label', 'span', 'div'])
+                    if prev:
+                        label = prev.get_text(strip=True)
+
+                if label and len(label) > 2:
+                    normalized = normalize_for_dedup(label)
+                    if normalized in seen_questions or len(normalized) < 3:
+                        continue
+                    seen_questions.add(normalized)
+                    order += 1
+
+                    # Detect if required
+                    required = (
+                        field.get('required') is not None or
+                        '*' in label or
+                        field.get('aria-required') == 'true'
+                    )
+
+                    # Clean label
+                    clean_label = re.sub(r'\s*\*\s*$', '', label).strip()
+
+                    # Detect max length
+                    max_chars = None
+                    maxlength = field.get('maxlength')
+                    if maxlength:
+                        try:
+                            max_chars = int(maxlength)
+                        except ValueError:
+                            pass
+
+                    questions.append({
+                        'question': clean_label,
+                        'field_type': field.name if field.name == 'textarea' else field_type,
+                        'required': required,
+                        'max_chars': max_chars,
+                        'max_words': None,
+                        'hint': None,
+                        'order': order,
+                    })
+
+        # Strategy 2: Extract from text patterns (for non-form pages or embedded forms)
+        # Patterns like:
+        # - "Project title *"
+        # - "Project proposal (3000 words max)"
+        # - "What problem are you trying to solve? 200 words max."
+
+        text_patterns = [
+            # "Question text * \n" or "Field name *"
+            r'^([A-Z][^.\n]{5,100})\s*\*\s*$',
+            # "Question (500 words max)" or "Question (up to 2000 characters)"
+            r'^([A-Z][^.\n]{5,100})\s*\((?:up to\s*)?(\d+)\s*(?:words?|characters?)\s*(?:max|maximum)?\)',
+            # "Question\n200 words max" or "Question. Up to 500 words."
+            r'^([A-Z][^\n]{5,100})\n\s*(?:Up to\s*)?(\d+)\s*(?:words?|characters?)\s*(?:max|maximum)?\.?$',
+        ]
+
+        lines = full_text.split('\n')
+        for i, line in enumerate(lines):
+            line = line.strip()
+            if not line or len(line) < 5:
+                continue
+
+            for pattern in text_patterns:
+                match = re.match(pattern, line, re.IGNORECASE | re.MULTILINE)
+                if match:
+                    question_text = match.group(1).strip()
+
+                    # Skip if already seen or too generic
+                    normalized = normalize_for_dedup(question_text)
+                    if normalized in seen_questions or len(normalized) < 5:
+                        continue
+
+                    # Skip navigation/boilerplate
+                    skip_words = ['submit', 'next', 'previous', 'back', 'cancel', 'sign in', 'log in']
+                    if any(sw in question_text.lower() for sw in skip_words):
+                        continue
+
+                    seen_questions.add(normalized)
+                    order += 1
+
+                    # Extract word/char limit if present
+                    max_words = None
+                    max_chars = None
+                    if len(match.groups()) > 1 and match.group(2):
+                        limit_val = int(match.group(2))
+                        if 'char' in line.lower():
+                            max_chars = limit_val
+                        else:
+                            max_words = limit_val
+
+                    # Check next line for limit info
+                    if i + 1 < len(lines):
+                        next_line = lines[i + 1].strip().lower()
+                        limit_match = re.search(r'(\d+)\s*(?:words?|characters?)', next_line)
+                        if limit_match:
+                            limit_val = int(limit_match.group(1))
+                            if 'char' in next_line:
+                                max_chars = max_chars or limit_val
+                            else:
+                                max_words = max_words or limit_val
+
+                    # Determine field type based on limit
+                    field_type = 'text'
+                    if max_words and max_words > 100:
+                        field_type = 'textarea'
+                    elif max_chars and max_chars > 500:
+                        field_type = 'textarea'
+
+                    questions.append({
+                        'question': question_text,
+                        'field_type': field_type,
+                        'required': '*' in line,
+                        'max_chars': max_chars,
+                        'max_words': max_words,
+                        'hint': None,
+                        'order': order,
+                    })
+                    break
+
+        # Strategy 3: Look for questions with word limits on the next line
+        # Pattern: "What problem... ?\nSome description... 200 words max."
+        for i, line in enumerate(lines):
+            line = line.strip()
+            if not line or len(line) < 10:
+                continue
+
+            # Check if this looks like a question (ends with ?)
+            if line.endswith('?') and len(line) > 15:
+                # Check next 2 lines for word limit
+                for j in range(1, 3):
+                    if i + j >= len(lines):
+                        break
+                    next_line = lines[i + j].strip().lower()
+                    limit_match = re.search(r'(\d+)\s*(?:words?|characters?)\s*(?:max|maximum)?', next_line)
+                    if limit_match:
+                        question_text = line
+                        normalized = normalize_for_dedup(question_text)
+                        if normalized not in seen_questions and len(normalized) > 10:
+                            seen_questions.add(normalized)
+                            order += 1
+                            limit_val = int(limit_match.group(1))
+                            is_chars = 'char' in next_line
+                            questions.append({
+                                'question': question_text,
+                                'field_type': 'textarea',
+                                'required': False,
+                                'max_chars': limit_val if is_chars else None,
+                                'max_words': limit_val if not is_chars else None,
+                                'hint': lines[i + j].strip() if j == 1 else None,
+                                'order': order,
+                            })
+                        break
+
+        # Strategy 4: Look for labeled sections in the text
+        # Lines ending with "*" followed by content
+        current_step = None
+        for line in lines:
+            line = line.strip()
+
+            # Detect step markers like "Step 1:", "Step 2:"
+            step_match = re.match(r'^Step\s*\d+[:\s]', line, re.IGNORECASE)
+            if step_match:
+                current_step = line
+                continue
+
+            # Look for field-like patterns
+            if line.endswith('*') and len(line) > 5 and len(line) < 150:
+                question_text = line.rstrip('* ').strip()
+                normalized = normalize_for_dedup(question_text)
+                if normalized not in seen_questions and not question_text.lower().startswith(('step', 'submit')):
+                    seen_questions.add(normalized)
+                    order += 1
+                    questions.append({
+                        'question': question_text,
+                        'field_type': 'text',
+                        'required': True,
+                        'max_chars': None,
+                        'max_words': None,
+                        'hint': current_step,
+                        'order': order,
+                    })
+
+        # Post-process: prefer questions with more detail (word limits, hints)
+        # and deduplicate better
+        final_questions = []
+        final_normalized = {}  # normalized -> question dict
+
+        for q in questions:
+            normalized = normalize_for_dedup(q['question'])
+            existing = final_normalized.get(normalized)
+
+            if existing:
+                # Prefer the one with more info (word limit > char limit > none)
+                existing_score = (1 if existing.get('max_words') else 0) + (0.5 if existing.get('max_chars') else 0)
+                new_score = (1 if q.get('max_words') else 0) + (0.5 if q.get('max_chars') else 0)
+                if new_score > existing_score:
+                    final_normalized[normalized] = q
+            else:
+                final_normalized[normalized] = q
+
+        # Re-order by original order
+        final_questions = sorted(final_normalized.values(), key=lambda x: x.get('order', 999))
+
+        # Re-assign order numbers
+        for i, q in enumerate(final_questions, 1):
+            q['order'] = i
+
+        return final_questions[:30]
 
     def _llm_extract(self, text: str, title: str) -> Dict[str, Any]:
         """Use LLM to extract structured grant information."""
